@@ -271,13 +271,20 @@ PRODUCT_COPY_FILES += \
   保证 IPsec 封装的入站 TCP `[SYN,ACK]` 报文能正确匹配发起连接的本地 socket，完成三次握手。
 
 ### 5.3 通话 QoS 承载协同与 `lgdataservice.apk` 补丁
-- **目标组件**：`lgdataservice.apk`、`device/lge/sdm845-common/sepolicy`
+- **目标组件**：`lgdataservice.apk`、`hardware/lge/sepolicy`、`device/lge/sdm845-common/sepolicy`
 - **实施要点**：
   1. **运行时特性启用 (`classes2.dex`)**：在 `com.lge.lgdata.LGDataRuntimeFeature.smali` 的 `isEnabled()` 与 `isEnabled(int)` 中，当特性为 `LGP_DATA_DATACONNECTION_QOS_NOTIFY` 时恒定返回 `true` (`0x1`)。
   2. **系统属性安全封装 (`classes.dex` / `classes2.dex`)**：引入 `com.lge.lgdata.SafeProperties` 安全包裹类，捕获 `SystemProperties.set` 抛出的所有异常，规避应用在 `MapconPolicyController.<init>` 阶段崩溃。
   3. **SELinux 策略适配**：
      - 在 `device/lge/sdm845-common/sepolicy/system_ext/private/seapp_contexts` 中配置 `type=radio_data_file`。
-     - 在 `device/lge/sdm845-common/sepolicy/vendor/hal_lgdata_default.te` 中允许 `vendor_dataservice_app` 查询 `hal_lgdata_hwservice` 并与 `hal_lgdata_default` 执行 Binder 通信。
+     - 在 `hardware/lge/sepolicy/vendor/hal_lgdata_default.te` 中为 `hal_lgdata_default` 配置 QMI IPC Router 套接字权限：
+       ```te
+       allow hal_lgdata_default self:qipcrtr_socket create_socket_perms_no_ioctl;
+       allow hal_lgdata_default self:socket create_socket_perms_no_ioctl;
+       allow hal_lgdata_default self:socket ioctl;
+       allowxperm hal_lgdata_default self:socket ioctl msm_sock_ipc_ioctls;
+       ```
+     - 在 `device/lge/sdm845-common/sepolicy/vendor/hal_lgdata_default.te` 中允许 `vendor_dataservice_app` 查询 `hal_lgdata_hwservice` 并与 `hal_lgdata_default` 执行双向 Binder 通信。
   4. **重构签名**：使用 platform 私钥签名重新打包 `lgdataservice.apk` 并同步至 `staging/` 与 `vendor/lge/` 仓库。
 
 

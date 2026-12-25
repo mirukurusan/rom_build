@@ -721,7 +721,7 @@ VoLTE 协议栈包含应用层（[`com.lge.ims`](https://github.com/mirukurusan/
   1. **QoS Precondition 资源预留依赖机制**：
      运营商配置文件中开启了 `LGE_FEATURE_SDP_PRECONDITION`（值为 1）与 `nLocalFeature` 预留特性掩码（值为 15，其中 bit 2 代表会话 Precondition 特性），促使 IMS 协议栈在初始 `INVITE` 中强行添加 `Require: precondition` 头部以及 `a=curr:qos local none` / `a=des:qos mandatory local sendrecv` 属性行。
   2. **协议栈 QoS 资源等待超时**：
-     在发起呼叫及收到 `183 Session Progress` 时，协议栈启动 `QoSTimer` 等待本地 QCI 1 语音专用承载就绪通知（`nUETIMER_QOS_WAIT = 6` 秒）。在 AOSP 环境中，高通开源 RIL 栈不经由 LG 专有私有事件广播 `com.lge.internal.telephony.qos-changed` 通知上层，导致 `QoSTimer` 必定超时。
+     在发起呼叫及收到 `183 Session Progress` 时，协议栈启动 `QoSTimer` 等待本地 QCI 1 语音专用承载就绪通知（`nUETIMER_QOS_WAIT = 6` 秒）。当 QoS 承载状态通知未到达或网络未完成 precondition 资源预留时，`QoSTimer` 超时（QoS 通知链路的 SELinux 策略说明见问题 36）。
   3. **超时触发本地挂断或 CSFB 回落**：
      `nUETIMER_QOS_WAIT` 达到 6 秒上限后，`BaseSession::QoSTimerExpired` 触发会话失败流程：已接通呼叫（如 10010）本地强制终止并上报 145 错误码；未接通呼叫则向网络发出 `CANCEL` 取消 VoLTE 呼叫并触发 CSFB 回落至 3G。
   4. **配置数据库版本校验与覆盖机制**：
@@ -1208,3 +1208,78 @@ VoLTE 协议栈包含应用层（[`com.lge.ims`](https://github.com/mirukurusan/
   2. **部署与即时生效**：
      - 更新预置 APK 至 `vendor/lge/sdm845-common/proprietary/system_ext/priv-app/Ims6/Ims6.apk`。
      - 无需重新全量编译刷机，可直接使用 ADB 将 `Ims6.apk` 推送至 `/system_ext/priv-app/Ims6/Ims6.apk`，重启运行时或杀死 `com.lge.ims` 进程触发重载生效。
+
+---
+
+### 问题 36：VoLTE 来电无振铃/无法接听（MT 呼叫卡在 QoS Precondition 等待，状态机不进入 `ALERTING`）
+
+- **现象**：
+  插入印度 Airtel SIM 卡（MCC/MNC `40492` → `SIMOperatorDetector` 识别为 `operator=ARTL, country=IN`）时，VoLTE 去电正常，但 VoLTE 来电无振铃且无法接听：
+  - 主叫侧 `INVITE` 正常到达，本机依次回复 `183 Session Progress`、响应 `PRACK` 的 `200 OK`，随后本机不发起 180 Ringing，也不弹出系统来电界面。
+  - 主叫等待约 21~28 秒后发送 `CANCEL`，本机回复 `487 Request Terminated`。
+  - 本机日志仅出现 `UCSession::SendIncomingCallInfo` → Java `UCApp` `MSG[1104]`（`SendIncomingCallInfo`），全程没有 `SendIncomingSession` / `MSG[1103]`、`getPendingSession`、`ImsCallSessionImpl` 创建或 `IncomingCall :: callId` 日志，也没有 Telecom / InCallUI 活动。
+  - 本机原生 IMS 侧关键日志：
+    ```text
+    GetLocalFeatures : Option[0] [1f]
+    IsLocalSupportedFeature : [4][TRUE]
+    SDPPreconditionHelper::IsPreconditionIncludedInSDP : FALSE
+    GlobalEarlySession::StatePROVISION_SSPrackReceived
+    QoSPreconditionManager::IsQoSEnabled : audio[FALSE] video[TRUE] text[TRUE]
+    UCSessionCommonConfig::GetTimeQosWait : Option[0] [10]
+    QoSTimer::StartQoSTimer : duration[10000]
+    ... 10 秒后 ...
+    QoSPreconditionManager::NotifyReserveFailedByQoSTimerExpired : audio
+    GlobalEarlySession::QoSReserveFailed : [0]
+    GlobalUCSession::HandleQoSInactive : ignore inactive
+    ```
+  - 原厂 `LM-G710EMW 30g` 固件中的 `Ims6.apk` 的 `assets/Configuration/ARTL/IN/configuration.ARTL.IN.xml` 与本项目预置的 `ARTL/IN` 配置在关键参数上一致（`LGE_FEATURE_SDP_PRECONDITION=1`、`nLocalFeature=31`、`nUETIMER_QOS_WAIT=10`、`nUETIMER_QOS_FORCE_FAKE=0`、`bPR_Answer=1`），原厂 Android 10 系统上 VoLTE 来电正常。
+
+- **根因分析**：
+  1. **MT 状态机的 QoS Precondition 分支**：
+     在 `libims.lge.so` 的 `GlobalEarlySession::StatePROVISION_SSPrackReceived`（偏移 `0xe43e74`）中，收到 PRACK 200 OK 后：
+     - 若 `IsLocalSupportedFeature(4)` 为 `false`（本地特性掩码清除 bit 2，即 `nLocalFeature & 4 == 0`），直接调用 `EarlySession::SendAlertingToListn()` 并切换状态至 `ALERTING`，随后触发 `UCSession::StateRINGING_Alerting` → `UCSession::SendIncomingSession()` → Java `UCApp` `MSG[1103]` → 创建 `ImsCallSessionImpl` 并通知 Telephony/Telecom 振铃。
+     - 若 `IsLocalSupportedFeature(4)` 为 `true`（如 `ARTL/IN` 的 `nLocalFeature=31`），则必须先满足 `QoSPreconditionManager::IsQoSEnabled()` 才调用 `SendAlertingToListn()`。在远端 INVITE SDP 不含 precondition 属性（`IsPreconditionIncludedInSDP : FALSE`）且本地尚未收到 QoS 就绪状态时，`IsQoSEnabled()` 对音频媒体返回 `false`，`ALERTING` 转换被跳过。
+     - 之后 10 秒 `QoSTimer` 超时进入 `QoSReserveFailed` → `Control(1)` → `HandleQoSInactive`；由于 SDP 中无 precondition，`GlobalUCQoSInfoHandler::IsRequired()` 返回 `false`，该超时被 `ignore inactive` 忽略，会话永久停留在 `PROVISION` 状态，直到主叫 `CANCEL`。
+  2. **QoS 就绪状态的传递链路**：
+     `GlobalEarlySession` 等待的本地 QoS 状态由 LG 专有 QMI/HIDL 通知链路提供：
+     ```text
+     modem QCI 1 专用承载 QMI QOS indication
+       → vendor.lge.hardware.lgdata@1.1-service（lgdatavendorlib.so / lge_qcci_data.so）
+       → HIDL ILgDataCallback::dataQosChangedInd
+       → lgdataservice (product.lge.data.server)
+       → broadcast com.lge.internal.telephony.qos-changed
+       → com.lge.ims: QoSInfoAgent
+       → 原生 QoS_NotifyStateChanged / QoSPreconditionManager 状态更新
+     ```
+  3. **`hal_lgdata_default` SELinux 策略缺失 QMI socket 权限**：
+     - `hardware/lge/sepolicy/vendor/hal_lgdata_default.te` 仅授予 `allow hal_lgdata_default self:qipcrtr_socket create;`，`device/lge/sdm845-common/sepolicy/vendor/hal_lgdata_default.te` 仅授予 `allow hal_lgdata_default self:socket create;`，缺少 QMI CCI 客户端所需的 socket 读写/绑定/连接权限以及 socket ioctl 扩展权限。
+     - 开发机日志 logcat48.log 中记录到 52 条被拒绝的 QMI ioctl：
+       ```text
+       avc: denied { ioctl } for comm="HwBinder:1252_1" path="socket:[...]" dev="sockfs"
+         ioctlcmd=0xc304 scontext=u:r:hal_lgdata_default:s0
+         tcontext=u:r:hal_lgdata_default:s0 tclass=socket permissive=0
+       avc: denied { ioctl } for comm="HwBinder:1252_1" path="socket:[...]" dev="sockfs"
+         ioctlcmd=0xc302 scontext=u:r:hal_lgdata_default:s0
+         tcontext=u:r:hal_lgdata_default:s0 tclass=socket permissive=0
+       ```
+       其中 `0xc302` 为 `IPC_ROUTER_IOCTL_LOOKUP_SERVER`，`0xc304` 为 `IPC_ROUTER_IOCTL_BIND_CONTROL_PORT`。
+     - 由于 ioctl 被 SELinux 拒绝，`vendor.lge.hardware.lgdata@1.1-service` 中的 QMI QOS 客户端初始化与 QMI 服务查找均失败，始终无法收到 modem 的 `QMI_QOS_FLOW_ACTIVATED` 指示，也不会触发 `dataQosChangedInd` 回调；`lgdataservice` 因而不广播 `com.lge.internal.telephony.qos-changed`，`QoSInfoAgent` 与原生 precondition 状态始终不更新，`IsQoSEnabled()` 恒为 `false`。
+  4. **原厂配置与移植环境差异**：
+     原厂 30g `Ims6.apk` 中 `ARTL/IN` 配置与当前预置完全一致，说明该配置本身符合 LG 原厂设计；原厂 Android 10 系统策略放行了 `hal_lgdata_default` 的 QMI socket ioctl，QoS 通知链路正常运行。此前问题 22、34 对全局/中国运营商/`OPEN.NA` 配置关闭 SDP precondition 的改动是在 QoS 通知链路未生效时的兼容兜底；未覆盖的运营商配置（如 `ARTL/IN`）仍保留 `LGE_FEATURE_SDP_PRECONDITION=1` 与 `nLocalFeature` bit 2，因而在 MT 呼叫时触发该问题。
+- **解决方式**：
+  1. **补全 `hal_lgdata_default` 的 QMI IPC Router 套接字权限 ([hardware/lge/sepolicy/vendor/hal_lgdata_default.te](https://github.com/mirukurusan/android_hardware_lge/tree/lineage-23.2-mod/sepolicy/vendor/hal_lgdata_default.te))**：
+     ```te
+     allow hal_lgdata_default self:qipcrtr_socket create_socket_perms_no_ioctl;
+     allow hal_lgdata_default self:socket create_socket_perms_no_ioctl;
+     allow hal_lgdata_default self:socket ioctl;
+     allowxperm hal_lgdata_default self:socket ioctl msm_sock_ipc_ioctls;
+     ```
+     - 权限口径与同平台其他 QMI HAL（[hal_soi_default.te](https://github.com/mirukurusan/android_hardware_lge/tree/lineage-23.2-mod/sepolicy/vendor/hal_soi_default.te)、[hal_vssims_default.te](https://github.com/mirukurusan/android_hardware_lge/tree/lineage-23.2-mod/sepolicy/vendor/hal_vssims_default.te)）保持一致。
+     - 移除 [device/lge/sdm845-common/sepolicy/vendor/hal_lgdata_default.te](https://github.com/mirukurusan/android_device_lge_sdm845-common/tree/lineage-23.2/sepolicy/vendor/hal_lgdata_default.te) 中冗余的 `allow hal_lgdata_default self:socket create;`，仅保留 `vendor_dataservice_app` 访问 `hal_lgdata_hwservice` 与双向 Binder 通信规则。
+  2. **验证方式**：
+     - 重新编译并刷机后，开机日志中不再出现 `scontext=u:r:hal_lgdata_default` 的 `avc: denied { ioctl }`。
+     - 来电建立过程中可看到 `QMI_QOS_FLOW_ACTIVATED`（HAL）、`dataQosChangedInd`、`lgdataservice` 的 `Broadcast QoS Information` 以及 `com.lge.ims` 的 `QoSInfoAgent` 状态更新日志。
+     - 原厂 `ARTL/IN` 配置下，MT 呼叫在 PRACK 200 OK 后进入 `ALERTING` 并触发 `SendIncomingSession`（MSG 1103）振铃，不再出现 `QoSReserveFailed` / `HandleQoSInactive : ignore inactive`。
+  3. **配置维护说明**：
+     - 修复该策略后，modem QCI 1 承载通知可正常到达 `com.lge.ims`，各运营商原厂 `configuration.*.xml` 中的 SDP precondition 流程可按原厂语义完成，无需再针对单个运营商修改 `LGE_FEATURE_SDP_PRECONDITION`、`nLocalFeature` 或 QoS 定时器参数。
+     - `Ims6.apk` 中此前由问题22、问题34引入的的全局、中国运营商、`OPEN.NA` 与 `TELE.BG` 配置已恢复原厂 SDP precondition 与 QoS 等待参数；未知运营商通用 `OPEN.NA` 模板、运营商映射等非 QoS 兜底改动继续保留。

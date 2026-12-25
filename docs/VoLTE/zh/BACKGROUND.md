@@ -101,9 +101,10 @@ LG 原厂 `ipsecd` 进程在 IPsec 连通时调用 `vendor.lge.hardware.property
 在 IPsec SA/SP 协商完成后，`com.lge.ims` 发起基于 IPv6 ESP 的 TCP 握手。针对 Linux 内核 `tcp_v6_rcv` 中套接字查找函数 `__inet6_lookup_skb` 参数顺序错位问题，修正 [kernel/lge/sdm845/net/ipv6/tcp_ipv6.c](https://github.com/mirukurusan/android_kernel_lge_sdm845/blob/lineage-23.2/net/ipv6/tcp_ipv6.c#L1458-L1464) 中的实参顺序，确保入站 `[SYN,ACK]` 报文能正确匹配本地套接字，消除 TCP 握手阶段的异常 RST，保障 IPsec 隧道上 SIP 鉴权注册成功完成。
 
 ### 4.7 通话 QoS 承载协同与前置条件（Preconditions）闭环
-VoLTE 呼叫遵循 RFC 3312 / 3GPP QoS 前置条件协商。在建立通话时，底层 modem 创建 QCI 1 语音专用承载并通过 HIDL `vendor.lge.hardware.lgdata` 向 `lgdataservice` (`product.lge.data.server`) 发送通知，经由其广播 `com.lge.internal.telephony.qos-changed` 通知 IMS 协议栈的 `QoSInfoAgent`。
+VoLTE 呼叫遵循 RFC 3312 / 3GPP QoS 前置条件协商。在建立通话时，底层 modem 创建 QCI 1 语音专用承载并通过 QMI QOS 指示上报，由 HIDL `vendor.lge.hardware.lgdata@1.1-service`（`lgdatavendorlib.so`、`lge_qcci_data.so`）接收，经 `ILgDataCallback::dataQosChangedInd` 转发至 `lgdataservice` (`product.lge.data.server`)，再由其广播 `com.lge.internal.telephony.qos-changed` 通知 IMS 协议栈的 `QoSInfoAgent`，驱动 `QoSPreconditionManager` 更新本地 QoS 状态。
 通过以下调整保障 QoS 链路闭环：
 - 在 `lgdataservice.apk` 的 `classes2.dex` 中恒定开启 `LGP_DATA_DATACONNECTION_QOS_NOTIFY` 运行时特性；
 - 引入安全属性读写包裹，规避 `MapconPolicyController` 初始化时因 `SystemProperties.set` 触发异常导致进程崩溃；
-- 在 SELinux 策略中为 `vendor_dataservice_app` 补充 `app_domain` 属性以及对 `hal_lgdata_hwservice` 的访问与 Binder 通信权限，保障承载事件顺利上报，杜绝 6 秒预留定时器超时引发的挂断与 3G CSFB 回落。
+- 在 `hardware/lge/sepolicy/vendor/hal_lgdata_default.te` 中为 `hal_lgdata_default` 授予 QMI IPC Router 套接字权限（`qipcrtr_socket` 与 `socket` 的 `create_socket_perms_no_ioctl`、`socket ioctl` 及 `allowxperm ... ioctl msm_sock_ipc_ioctls`），保证 `vendor.lge.hardware.lgdata@1.1-service` 的 QMI QOS 客户端可完成 `IPC_ROUTER_IOCTL_LOOKUP_SERVER` / `IPC_ROUTER_IOCTL_BIND_CONTROL_PORT` 并接收 modem 的 QOS 指示；
+- 在 SELinux 策略中为 `vendor_dataservice_app` 补充 `app_domain` 属性以及对 `hal_lgdata_hwservice` 的访问与 Binder 通信权限，保障承载事件顺利上报，避免 QoS 预留定时器超时引发通话挂断或 MT 来电不进入振铃流程。
 
